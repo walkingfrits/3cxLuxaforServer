@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<title>3CX Luxafor beheer</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1>3CX Luxafor beheer</h1>
+<form id="login" class="row"><input id="token" type="password" placeholder="Admin-token" required><button>Inloggen</button></form></header>
+<main id="app" class="hidden">
+<section>
+<h2>Gebruikers</h2>
+<form id="user-form" class="grid">
+<input type="hidden" id="u-id">
+<input id="u-name" placeholder="Naam" required>
+<input id="u-ext" placeholder="3CX-extensie" required>
+<input id="u-url" placeholder="Lamp-URL (Luxafor lokale webhook)" required>
+<input id="u-key" type="password" placeholder="Lamp-key (leeg = ongewijzigd)">
+<button>Opslaan</button><button type="button" id="u-cancel" class="secondary">Annuleren</button>
+</form>
+<table><thead><tr><th>Naam</th><th>Extensie</th><th>Lamp-URL</th><th>Status</th><th></th></tr></thead><tbody id="users"></tbody></table>
+</section>
+<section>
+<h2>Webhook API-keys</h2>
+<form id="key-form" class="row"><input id="k-label" placeholder="Label" required><button>Nieuwe key</button></form>
+<p id="new-key" class="notice hidden"></p>
+<table><thead><tr><th>Label</th><th></th></tr></thead><tbody id="keys"></tbody></table>
+</section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

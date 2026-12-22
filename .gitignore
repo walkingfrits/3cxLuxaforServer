@@ -1,0 +1,33 @@
+# Geheimen en lokale configuratie
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Go
+*.exe
+*.exe~
+*.test
+*.out
+/bin/
+/src/bin/
+vendor/
+
+# Docker (lokale overrides)
+docker-compose.override.yml
+
+# Editor en OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Claude Code (lokale instellingen)
+.claude/settings.local.json
+
+# Logs en tijdelijke bestanden
+*.log
+tmp/

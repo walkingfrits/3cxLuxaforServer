@@ -1,0 +1,105 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"log"
+	"time"
+)
+
+// Applier sets the lamp color (implemented by LampClient).
+type Applier interface {
+	Apply(ctx context.Context, url, key string, col Color) error
+}
+
+// BusyTimeout is how long a webhook-set "busy" is trusted when ActiveCalls is
+// not available; it protects against a missed end-of-call event.
+const BusyTimeout = 2 * time.Hour
+
+// Poller syncs 3CX presence to the lamps of the users in the database.
+type Poller struct {
+	TX       *ThreeCX
+	Store    Store
+	Lamp     Applier
+	Interval time.Duration
+	// Custom maps lowercase 3CX profile names to a status (e.g. "custom 1" to "lunch").
+	Custom map[string]string
+
+	warnedCalls bool
+}
+
+// Run polls until ctx is cancelled.
+func (p *Poller) Run(ctx context.Context) {
+	t := time.NewTicker(p.Interval)
+	defer t.Stop()
+	for {
+		if err := p.Tick(ctx); err != nil {
+			log.Printf("3cx poll: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Tick performs a single sync. The lamp is updated before the status is
+// stored, so a failed update is retried on the next tick.
+//
+// Without ActiveCalls rights, calls are reported by the webhook (route B):
+// a user whose status is "busy" is then left alone until the webhook sends a
+// new status, or until BusyTimeout has passed.
+func (p *Poller) Tick(ctx context.Context) error {
+	pres, err := p.TX.Users(ctx)
+	if err != nil {
+		return err
+	}
+	callsKnown := true
+	busy, err := p.TX.ActiveCalls(ctx)
+	if err != nil {
+		if !errors.Is(err, ErrForbidden) {
+			return err
+		}
+		if !p.warnedCalls {
+			log.Printf("3cx: geen rechten voor ActiveCalls; gesprekken (busy) komen via de webhook")
+			p.warnedCalls = true
+		}
+		callsKnown = false
+		busy = map[string]bool{}
+	}
+	byExt := map[string]PresenceUser{}
+	for _, u := range pres {
+		byExt[u.Number] = u
+	}
+	ours, err := p.Store.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, u := range ours {
+		pu, ok := byExt[u.Extension]
+		if !ok {
+			continue
+		}
+		if !callsKnown && u.Status == "busy" && time.Since(u.UpdatedAt) < BusyTimeout {
+			continue
+		}
+		want := StatusFor(pu, busy[u.Extension], p.Custom)
+		if want == u.Status {
+			continue
+		}
+		full, err := p.Store.UserByExtension(ctx, u.Extension)
+		if err != nil {
+			log.Printf("3cx poll: %s: %v", u.Extension, err)
+			continue
+		}
+		if err := p.Lamp.Apply(ctx, full.LampURL, full.LampKey, ColorFor(want)); err != nil {
+			log.Printf("3cx poll: lamp %s: %v", u.Extension, err)
+			continue
+		}
+		if err := p.Store.SetStatus(ctx, full.ID, want); err != nil {
+			log.Printf("3cx poll: %s: %v", u.Extension, err)
+		}
+	}
+	return nil
+}
