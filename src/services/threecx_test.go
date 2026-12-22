@@ -236,3 +236,56 @@ func TestPollerRespectsWebhookBusy(t *testing.T) {
 		t.Errorf("101 is Available in 3CX and must stay available, got %s", st.users[0].Status)
 	}
 }
+
+type seqLamp struct{ seq []Color }
+
+func (l *seqLamp) Apply(_ context.Context, _, _ string, c Color) error {
+	l.seq = append(l.seq, c)
+	return nil
+}
+
+func TestPollerRefreshResetsTimer(t *testing.T) {
+	ts := fake3CX(t, 403)
+	defer ts.Close()
+	now := time.Now()
+	st := &pollStore{users: []User{{ID: 1, Extension: "101", Status: "offline"}}}
+	lamp := &seqLamp{}
+	p := &Poller{
+		TX: NewThreeCX(ts.URL, "id", "sec"), Store: st, Lamp: lamp, Interval: time.Second,
+		RefreshEvery: 235 * time.Minute, Now: func() time.Time { return now },
+	}
+	ctx := context.Background()
+	tick := func() int { p.Tick(ctx); return len(lamp.seq) }
+
+	if n := tick(); n != 1 || lamp.seq[0] != (Color{G: 255}) { // status change: just the color
+		t.Fatalf("first tick: %+v", lamp.seq)
+	}
+	now = now.Add(234 * time.Minute)
+	if n := tick(); n != 1 {
+		t.Fatalf("no refresh expected before the interval, got %+v", lamp.seq)
+	}
+	now = now.Add(2 * time.Minute) // 236 min: due
+	if n := tick(); n != 3 || !lamp.seq[1].Clear || lamp.seq[2] != (Color{G: 255}) {
+		t.Fatalf("refresh must be off then on, got %+v", lamp.seq)
+	}
+	if n := tick(); n != 3 {
+		t.Fatalf("no second refresh right after, got %+v", lamp.seq)
+	}
+}
+
+func TestPollerNoRefreshWhenOfflineOrDisabled(t *testing.T) {
+	ts := fake3CX(t, 403)
+	defer ts.Close()
+	now := time.Now()
+	// 103 is not registered in 3CX: offline, never refreshed.
+	st := &pollStore{users: []User{{ID: 3, Extension: "103", Status: "offline"}}}
+	lamp := &seqLamp{}
+	p := &Poller{TX: NewThreeCX(ts.URL, "id", "sec"), Store: st, Lamp: lamp, Interval: time.Second,
+		RefreshEvery: time.Minute, Now: func() time.Time { return now }}
+	p.Tick(context.Background())
+	now = now.Add(time.Hour)
+	p.Tick(context.Background())
+	if len(lamp.seq) != 0 {
+		t.Fatalf("offline lamp must not be touched, got %+v", lamp.seq)
+	}
+}

@@ -24,8 +24,22 @@ type Poller struct {
 	Interval time.Duration
 	// Custom maps lowercase 3CX profile names to a status (e.g. "custom 1" to "lunch").
 	Custom map[string]string
+	// RefreshEvery is how often an unchanged lamp is switched off for
+	// ResetPause and then switched on again, to reset the Luxafor timer
+	// (a color stays on for at most 4 hours). 0 disables the refresh.
+	RefreshEvery time.Duration
+	ResetPause   time.Duration
 
+	Now         func() time.Time // for tests; defaults to time.Now
 	warnedCalls bool
+	lastSent    map[string]time.Time
+}
+
+func (p *Poller) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
 }
 
 // Run polls until ctx is cancelled.
@@ -44,6 +58,16 @@ func (p *Poller) Run(ctx context.Context) {
 	}
 }
 
+func (p *Poller) pause(ctx context.Context) {
+	if p.ResetPause <= 0 {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(p.ResetPause):
+	}
+}
+
 // Tick performs a single sync. The lamp is updated before the status is
 // stored, so a failed update is retried on the next tick.
 //
@@ -51,6 +75,9 @@ func (p *Poller) Run(ctx context.Context) {
 // a user whose status is "busy" is then left alone until the webhook sends a
 // new status, or until BusyTimeout has passed.
 func (p *Poller) Tick(ctx context.Context) error {
+	if p.lastSent == nil {
+		p.lastSent = map[string]time.Time{}
+	}
 	pres, err := p.TX.Users(ctx)
 	if err != nil {
 		return err
@@ -81,11 +108,16 @@ func (p *Poller) Tick(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		if !callsKnown && u.Status == "busy" && time.Since(u.UpdatedAt) < BusyTimeout {
-			continue
+		var want string
+		if !callsKnown && u.Status == "busy" && p.now().Sub(u.UpdatedAt) < BusyTimeout {
+			want = "busy" // set by the webhook, keep it
+		} else {
+			want = StatusFor(pu, busy[u.Extension], p.Custom)
 		}
-		want := StatusFor(pu, busy[u.Extension], p.Custom)
-		if want == u.Status {
+		changed := want != u.Status
+		due := !changed && want != "offline" && p.RefreshEvery > 0 &&
+			p.now().Sub(p.lastSent[u.Extension]) >= p.RefreshEvery
+		if !changed && !due {
 			continue
 		}
 		full, err := p.Store.UserByExtension(ctx, u.Extension)
@@ -93,12 +125,23 @@ func (p *Poller) Tick(ctx context.Context) error {
 			log.Printf("3cx poll: %s: %v", u.Extension, err)
 			continue
 		}
+		if due {
+			// Switch off briefly to reset the timer of the lamp.
+			if err := p.Lamp.Apply(ctx, full.LampURL, full.LampKey, Color{Clear: true}); err != nil {
+				log.Printf("3cx poll: lamp %s: %v", u.Extension, err)
+				continue
+			}
+			p.pause(ctx)
+		}
 		if err := p.Lamp.Apply(ctx, full.LampURL, full.LampKey, ColorFor(want)); err != nil {
 			log.Printf("3cx poll: lamp %s: %v", u.Extension, err)
 			continue
 		}
-		if err := p.Store.SetStatus(ctx, full.ID, want); err != nil {
-			log.Printf("3cx poll: %s: %v", u.Extension, err)
+		p.lastSent[u.Extension] = p.now()
+		if changed {
+			if err := p.Store.SetStatus(ctx, full.ID, want); err != nil {
+				log.Printf("3cx poll: %s: %v", u.Extension, err)
+			}
 		}
 	}
 	return nil

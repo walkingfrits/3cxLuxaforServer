@@ -69,11 +69,19 @@ func startPoller(store services.Store, lamp services.Applier) {
 		}
 		interval = time.Duration(secs) * time.Second
 	}
+	refresh := 235 * time.Minute
+	if v := os.Getenv("THREECX_LAMP_REFRESH_MINUTES"); v != "" {
+		mins, err := strconv.Atoi(v)
+		if err != nil || mins < 0 {
+			log.Fatal("THREECX_LAMP_REFRESH_MINUTES moet een geheel aantal minuten zijn (0 = uit)")
+		}
+		refresh = time.Duration(mins) * time.Minute
+	}
 	custom := map[string]string{
 		strings.ToLower(envOr("THREECX_PROFILE_LUNCH", "Custom 1")): "lunch",
 		strings.ToLower(envOr("THREECX_PROFILE_VISIT", "Custom 2")): "visit",
 	}
-	p := &services.Poller{TX: tx, Store: store, Lamp: lamp, Interval: interval, Custom: custom}
+	p := &services.Poller{TX: tx, Store: store, Lamp: lamp, Interval: interval, Custom: custom, RefreshEvery: refresh, ResetPause: time.Second}
 	go p.Run(context.Background())
 	log.Printf("3CX-poller actief (%s, elke %s)", base, interval)
 }
