@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -27,16 +28,22 @@ func fake3CX(t *testing.T, callsStatus int) *httptest.Server {
 				{"Number": "101", "CurrentProfileName": "Available", "IsRegistered": true},
 				{"Number": "102", "CurrentProfileName": "Do not disturb", "IsRegistered": true},
 				{"Number": "103", "CurrentProfileName": "Away", "IsRegistered": false},
+				{"Number": "104", "CurrentProfileName": "Available", "IsRegistered": true},
+				{"Number": "105", "CurrentProfileName": "Available", "IsRegistered": true},
+				{"Number": "106", "CurrentProfileName": "Available", "IsRegistered": true},
 			}})
-		case "/xapi/v1/ActiveCalls":
+		case "/callcontrol":
 			if callsStatus != 200 {
 				w.WriteHeader(callsStatus)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"value": []map[string]any{
-				{"Caller": "Ext.101 (Test)", "Callee": "0612345678", "Status": "Talking"},
-				{"Caller": "Ext.102", "Callee": "Ext.101", "Status": "Ringing"},
-			}})
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"dn": "101", "participants": []map[string]any{{"status": "Connected"}}},
+				{"dn": "102", "participants": []map[string]any{}},
+				{"dn": "104", "participants": []map[string]any{{"status": "Ringing"}}},
+				{"dn": "105", "participants": []map[string]any{{"status": "Ringing"}, {"status": "Connected"}}},
+				{"dn": "106", "participants": []map[string]any{{"status": "Dialing"}}},
+			})
 		default:
 			w.WriteHeader(404)
 		}
@@ -46,37 +53,32 @@ func fake3CX(t *testing.T, callsStatus int) *httptest.Server {
 func TestStatusFor(t *testing.T) {
 	custom := map[string]string{"custom 1": "lunch", "custom 2": "visit"}
 	cases := []struct {
-		u      PresenceUser
-		inCall bool
-		want   string
+		u    PresenceUser
+		call string
+		want string
 	}{
-		{PresenceUser{Profile: "Available", IsRegistered: true}, false, "available"},
-		{PresenceUser{Profile: "Available", IsRegistered: true}, true, "busy"},
-		{PresenceUser{Profile: "Away", IsRegistered: true}, false, "away"},
-		{PresenceUser{Profile: "Lunch", IsRegistered: true}, false, "lunch"},
-		{PresenceUser{Profile: "Klantbezoek", IsRegistered: true}, false, "visit"},
-		{PresenceUser{Profile: "Custom 1", IsRegistered: true}, false, "lunch"},
-		{PresenceUser{Profile: " custom 2 ", IsRegistered: true}, false, "visit"},
-		{PresenceUser{Profile: "Custom 3", IsRegistered: true}, false, "available"},
-		{PresenceUser{Profile: "Custom 1", IsRegistered: true}, true, "busy"},
-		{PresenceUser{Profile: "Business trip", IsRegistered: true}, false, "visit"},
-		{PresenceUser{Profile: "Do not disturb", IsRegistered: true}, false, "dnd"},
-		{PresenceUser{Profile: "Out of office", IsRegistered: true}, false, "dnd"},
-		{PresenceUser{Profile: "Out of office", IsRegistered: true}, true, "busy"},
-		{PresenceUser{Profile: "Available", IsRegistered: false}, true, "offline"},
-		{PresenceUser{Profile: "Iets nieuws", IsRegistered: true}, false, "available"},
+		{PresenceUser{Profile: "Available", IsRegistered: true}, "", "available"},
+		{PresenceUser{Profile: "Available", IsRegistered: true}, CallConnected, "busy"},
+		{PresenceUser{Profile: "Away", IsRegistered: true}, "", "away"},
+		{PresenceUser{Profile: "Lunch", IsRegistered: true}, "", "lunch"},
+		{PresenceUser{Profile: "Klantbezoek", IsRegistered: true}, "", "visit"},
+		{PresenceUser{Profile: "Custom 1", IsRegistered: true}, "", "lunch"},
+		{PresenceUser{Profile: " custom 2 ", IsRegistered: true}, "", "visit"},
+		{PresenceUser{Profile: "Custom 3", IsRegistered: true}, "", "available"},
+		{PresenceUser{Profile: "Custom 1", IsRegistered: true}, CallConnected, "busy"},
+		{PresenceUser{Profile: "Business trip", IsRegistered: true}, "", "visit"},
+		{PresenceUser{Profile: "Do not disturb", IsRegistered: true}, "", "dnd"},
+		{PresenceUser{Profile: "Out of office", IsRegistered: true}, "", "dnd"},
+		{PresenceUser{Profile: "Out of office", IsRegistered: true}, CallConnected, "busy"},
+		{PresenceUser{Profile: "Available", IsRegistered: false}, CallConnected, "offline"},
+		{PresenceUser{Profile: "Iets nieuws", IsRegistered: true}, "", "available"},
+		{PresenceUser{Profile: "Available", IsRegistered: true}, CallRinging, "ringing"},
+		{PresenceUser{Profile: "Do not disturb", IsRegistered: true}, CallRinging, "ringing"},
+		{PresenceUser{Profile: "Available", IsRegistered: false}, CallRinging, "offline"},
 	}
 	for _, c := range cases {
-		if got := StatusFor(c.u, c.inCall, custom); got != c.want {
-			t.Errorf("%+v call=%v: got %q want %q", c.u, c.inCall, got, c.want)
-		}
-	}
-}
-
-func TestExtensionOf(t *testing.T) {
-	for in, want := range map[string]string{"Ext.101 (Test)": "101", "Test (102)": "102", "103": "103", "0612345678": "0612345678", "Naam": ""} {
-		if got := extensionOf(in); got != want {
-			t.Errorf("%q: got %q want %q", in, got, want)
+		if got := StatusFor(c.u, c.call, custom); got != c.want {
+			t.Errorf("%+v call=%q: got %q want %q", c.u, c.call, got, c.want)
 		}
 	}
 }
@@ -86,12 +88,12 @@ func TestThreeCXClient(t *testing.T) {
 	defer ts.Close()
 	c := NewThreeCX(ts.URL, "id", "sec")
 	us, err := c.Users(context.Background())
-	if err != nil || len(us) != 3 || us[1].Profile != "Do not disturb" {
+	if err != nil || len(us) != 6 || us[1].Profile != "Do not disturb" {
 		t.Fatalf("users: %v %+v", err, us)
 	}
-	busy, err := c.ActiveCalls(context.Background())
-	if err != nil || !busy["101"] || busy["102"] {
-		t.Fatalf("calls: %v %+v", err, busy)
+	calls, err := c.CallStates(context.Background())
+	if err != nil || calls["101"] != CallConnected || calls["104"] != CallRinging || calls["105"] != CallConnected || calls["106"] != CallConnected || calls["102"] != "" {
+		t.Fatalf("calls: %v %+v", err, calls)
 	}
 	bad := NewThreeCX(ts.URL, "id", "wrong")
 	if _, err := bad.Users(context.Background()); err == nil {
@@ -99,10 +101,10 @@ func TestThreeCXClient(t *testing.T) {
 	}
 }
 
-func TestActiveCallsForbidden(t *testing.T) {
+func TestCallStatesForbidden(t *testing.T) {
 	ts := fake3CX(t, 403)
 	defer ts.Close()
-	if _, err := NewThreeCX(ts.URL, "id", "sec").ActiveCalls(context.Background()); err != ErrForbidden {
+	if _, err := NewThreeCX(ts.URL, "id", "sec").CallStates(context.Background()); err != ErrForbidden {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -206,7 +208,7 @@ func TestUsersPaging(t *testing.T) {
 }
 
 func TestPollerRespectsWebhookBusy(t *testing.T) {
-	ts := fake3CX(t, 403) // no ActiveCalls rights: calls come from the webhook
+	ts := fake3CX(t, 403) // no Call Control access: calls come from the webhook
 	defer ts.Close()
 	fresh := time.Now().Add(-time.Minute)
 	stale := time.Now().Add(-3 * time.Hour)
@@ -287,5 +289,119 @@ func TestPollerNoRefreshWhenOfflineOrDisabled(t *testing.T) {
 	p.Tick(context.Background())
 	if len(lamp.seq) != 0 {
 		t.Fatalf("offline lamp must not be touched, got %+v", lamp.seq)
+	}
+}
+
+func TestCallControlRetriesOn401(t *testing.T) {
+	tokens, calls := 0, 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/connect/token":
+			tokens++
+			json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+		case "/callcontrol":
+			calls++
+			if calls == 1 { // first answer: token already invalid
+				w.WriteHeader(401)
+				return
+			}
+			json.NewEncoder(w).Encode([]map[string]any{{"dn": "101", "participants": []map[string]any{{"status": "Connected"}}}})
+		}
+	}))
+	defer ts.Close()
+	st, err := NewThreeCX(ts.URL, "id", "sec").CallStates(context.Background())
+	if err != nil || st["101"] != CallConnected || tokens != 2 || calls != 2 {
+		t.Fatalf("st=%v err=%v tokens=%d calls=%d", st, err, tokens, calls)
+	}
+}
+
+func TestPollerDialingIsSolid(t *testing.T) {
+	ts := fake3CX(t, 200)
+	defer ts.Close()
+	st := &pollStore{users: []User{{ID: 6, Extension: "106", Status: "available"}}} // 3CX: Dialing (outgoing)
+	lamp := &pollLamp{calls: map[string]Color{}}
+	p := &Poller{TX: NewThreeCX(ts.URL, "id", "sec"), Store: st, Lamp: lamp, Interval: time.Second}
+	if err := p.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if lamp.calls["url-106"] != (Color{R: 255, G: 200}) || st.users[0].Status != "busy" {
+		t.Errorf("dialing must be solid yellow, got %+v status %s", lamp.calls["url-106"], st.users[0].Status)
+	}
+}
+
+type syncLamp struct {
+	mu  sync.Mutex
+	seq map[string][]Color // per lamp url
+}
+
+func (l *syncLamp) Apply(_ context.Context, url, _ string, c Color) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seq == nil {
+		l.seq = map[string][]Color{}
+	}
+	l.seq[url] = append(l.seq[url], c)
+	return nil
+}
+
+func (l *syncLamp) get(url string) []Color {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]Color(nil), l.seq[url]...)
+}
+
+func TestPollerRingingBlinksUntilStopped(t *testing.T) {
+	ts := fake3CX(t, 200)
+	defer ts.Close()
+	st := &pollStore{users: []User{
+		{ID: 4, Extension: "104", Status: "available"}, // 3CX: Ringing
+		{ID: 5, Extension: "105", Status: "available"}, // 3CX: Ringing + Connected
+	}}
+	lamp := &syncLamp{}
+	p := &Poller{TX: NewThreeCX(ts.URL, "id", "sec"), Store: st, Lamp: lamp, Interval: time.Second, BlinkEvery: 5 * time.Millisecond}
+	if err := p.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st.users[0].Status != "ringing" {
+		t.Errorf("104 status %q", st.users[0].Status)
+	}
+	// 105 is connected: solid yellow, no blinking
+	if seq := lamp.get("url-105"); len(seq) != 1 || seq[0] != (Color{R: 255, G: 200}) || st.users[1].Status != "busy" {
+		t.Errorf("105 must be solid yellow, got %+v status %s", seq, st.users[1].Status)
+	}
+	time.Sleep(80 * time.Millisecond)
+	p.stopBlink("104")
+	seq := lamp.get("url-104")
+	if len(seq) < 4 {
+		t.Fatalf("104 must keep blinking, got %+v", seq)
+	}
+	for i, c := range seq {
+		wantOn := i%2 == 0
+		if wantOn && c != blinkColor || !wantOn && !c.Clear {
+			t.Fatalf("blink must alternate yellow/off starting with yellow, got %+v", seq)
+		}
+	}
+	n := len(seq)
+	time.Sleep(40 * time.Millisecond)
+	if len(lamp.get("url-104")) != n {
+		t.Errorf("no blink commands may follow stopBlink")
+	}
+}
+
+func TestPollerNextColorAfterBlinkStop(t *testing.T) {
+	lamp := &syncLamp{}
+	p := &Poller{Lamp: lamp, BlinkEvery: 5 * time.Millisecond}
+	p.startBlink(context.Background(), "104", "url-104", "k")
+	time.Sleep(30 * time.Millisecond)
+	p.stopBlink("104")
+	before := len(lamp.get("url-104"))
+	if before == 0 {
+		t.Fatal("blink did not start")
+	}
+	lamp.Apply(context.Background(), "url-104", "k", ColorFor("busy"))
+	time.Sleep(30 * time.Millisecond)
+	seq := lamp.get("url-104")
+	if len(seq) != before+1 || seq[len(seq)-1] != (Color{R: 255, G: 200}) {
+		t.Errorf("last color must stay solid yellow, got %+v", seq[before:])
 	}
 }

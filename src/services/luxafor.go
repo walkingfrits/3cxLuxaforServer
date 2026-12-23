@@ -32,6 +32,8 @@ func (c *LampClient) Apply(ctx context.Context, url, key string, col Color) erro
 	req := lampRequest{}
 	if col.Clear {
 		req.Payload = lampPayload{Command: "color.clear"}
+	} else if col.Pattern != "" {
+		req.Payload = lampPayload{Command: "pattern.play", Payload: map[string]string{"patternId": col.Pattern}}
 	} else {
 		req.Payload = lampPayload{
 			Command: "color.set",

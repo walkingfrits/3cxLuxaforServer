@@ -98,3 +98,24 @@ func TestNormalizeStatusAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestRingingPattern(t *testing.T) {
+	if got := ColorFor("ringing"); got.Pattern != "yellow-flashes" || got.Clear {
+		t.Fatalf("ringing must be the yellow flash pattern, got %+v", got)
+	}
+	if s, ok := NormalizeStatus("Ringing"); !ok || s != "ringing" {
+		t.Fatal("ringing alias")
+	}
+	var body string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+	}))
+	defer ts.Close()
+	if err := NewLampClient().Apply(context.Background(), ts.URL, "k", ColorFor("ringing")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, `"command":"pattern.play"`) || !strings.Contains(body, `"patternId":"yellow-flashes"`) {
+		t.Fatalf("body=%s", body)
+	}
+}

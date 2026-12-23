@@ -24,6 +24,8 @@ docker-compose.override.yml
 *.swp
 .DS_Store
 Thumbs.db
+.postman
+/postman/
 
 # Claude Code (lokale instellingen)
 .claude/settings.local.json

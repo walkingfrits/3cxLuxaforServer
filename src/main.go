@@ -61,7 +61,7 @@ func startPoller(store services.Store, lamp services.Applier) {
 		return
 	}
 	tx := services.NewThreeCX(base, mustEnv("THREECX_CLIENT_ID"), mustEnv("THREECX_CLIENT_SECRET"))
-	interval := 5 * time.Second
+	interval := 2 * time.Second
 	if v := os.Getenv("THREECX_POLL_INTERVAL"); v != "" {
 		secs, err := strconv.Atoi(v)
 		if err != nil || secs < 1 {

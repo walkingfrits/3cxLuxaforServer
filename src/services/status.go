@@ -6,6 +6,7 @@ import "strings"
 type Color struct {
 	R, G, B int
 	Clear   bool
+	Pattern string // Luxafor pattern id (e.g. "yellow-flashes"); overrides RGB
 }
 
 // NormalizeStatus maps free-form 3CX status text to a known status.
@@ -18,6 +19,8 @@ func NormalizeStatus(s string) (string, bool) {
 		return "busy", true
 	case "away", "afwezig", "brb":
 		return "away", true
+	case "ringing", "ring", "call_ringing":
+		return "ringing", true
 	case "dnd", "do_not_disturb", "do not disturb", "niet storen":
 		return "dnd", true
 	case "lunch":
@@ -45,6 +48,8 @@ func ColorFor(status string) Color {
 		return Color{R: 0, G: 0, B: 255} // blauw
 	case "visit":
 		return Color{R: 160, G: 0, B: 255} // paars
+	case "ringing":
+		return Color{Pattern: "yellow-flashes"} // geel knipperend
 	}
 	return Color{Clear: true}
 }

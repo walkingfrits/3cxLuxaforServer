@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -72,32 +71,49 @@ func (c *ThreeCX) bearer(ctx context.Context) (string, error) {
 	return c.token, nil
 }
 
+// getJSON performs an authorized GET and decodes the JSON answer. A 401 (3CX
+// invalidates call-control tokens quickly) is retried once with a new token.
+// A 403 or 404 is reported as ErrForbidden: no access to this endpoint.
+func (c *ThreeCX) getJSON(ctx context.Context, urlPath string, out any) error {
+	for attempt := 0; ; attempt++ {
+		tok, err := c.bearer(ctx)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+urlPath, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			return err
+		}
+		status := resp.StatusCode
+		var decErr error
+		if status == http.StatusOK {
+			decErr = json.NewDecoder(resp.Body).Decode(out)
+		}
+		resp.Body.Close()
+		switch status {
+		case http.StatusOK:
+			return decErr
+		case http.StatusForbidden, http.StatusNotFound:
+			return ErrForbidden
+		case http.StatusUnauthorized:
+			c.mu.Lock()
+			c.token = ""
+			c.mu.Unlock()
+			if attempt == 0 {
+				continue
+			}
+		}
+		return fmt.Errorf("3cx %s: status %d", urlPath, status)
+	}
+}
+
 func (c *ThreeCX) get(ctx context.Context, path string, out any) error {
-	tok, err := c.bearer(ctx)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/xapi/v1/"+path, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return json.NewDecoder(resp.Body).Decode(out)
-	case http.StatusForbidden:
-		return ErrForbidden
-	case http.StatusUnauthorized:
-		c.mu.Lock()
-		c.token = ""
-		c.mu.Unlock()
-	}
-	return fmt.Errorf("3cx %s: status %d", path, resp.StatusCode)
+	return c.getJSON(ctx, "/xapi/v1/"+path, out)
 }
 
 // Users returns the presence of all 3CX users. 3CX caps $top at 100, so
@@ -120,60 +136,62 @@ func (c *ThreeCX) Users(ctx context.Context) ([]PresenceUser, error) {
 	}
 }
 
-var extPattern = regexp.MustCompile(`Ext\.?\s*(\d+)|\((\d+)\)|^\s*(\d+)\s*$`)
+// Call states per extension, as returned by CallStates.
+const (
+	CallRinging   = "ringing"
+	CallConnected = "connected"
+)
 
-// extensionOf extracts an extension number from a 3CX caller/callee label.
-func extensionOf(label string) string {
-	m := extPattern.FindStringSubmatch(label)
-	for i := 1; i < len(m); i++ {
-		if m[i] != "" {
-			return m[i]
-		}
+// CallStates reads the Call Control API (GET /callcontrol) and returns, per
+// extension, whether a call is ringing (incoming) or active (connected or
+// dialing out). Extensions
+// without a call are absent. Only extensions the client may control are
+// listed by 3CX.
+func (c *ThreeCX) CallStates(ctx context.Context) (map[string]string, error) {
+	var dns []struct {
+		DN           string `json:"dn"`
+		Participants []struct {
+			Status string `json:"status"`
+		} `json:"participants"`
 	}
-	return ""
-}
-
-// ActiveCalls returns the set of extensions that are currently talking.
-func (c *ThreeCX) ActiveCalls(ctx context.Context) (map[string]bool, error) {
-	var r struct {
-		Value []struct {
-			Caller string `json:"Caller"`
-			Callee string `json:"Callee"`
-			Status string `json:"Status"`
-		} `json:"value"`
-	}
-	if err := c.get(ctx, "ActiveCalls", &r); err != nil {
+	if err := c.getJSON(ctx, "/callcontrol", &dns); err != nil {
 		return nil, err
 	}
-	busy := map[string]bool{}
-	for _, call := range r.Value {
-		if !strings.EqualFold(call.Status, "Talking") {
-			continue
-		}
-		for _, l := range []string{call.Caller, call.Callee} {
-			if e := extensionOf(l); e != "" {
-				busy[e] = true
+	out := map[string]string{}
+	for _, d := range dns {
+		for _, p := range d.Participants {
+			switch strings.ToLower(p.Status) {
+			case "connected", "dialing": // dialing (outgoing): solid yellow is enough
+				out[d.DN] = CallConnected
+			case "ringing": // incoming call: blink
+				if out[d.DN] != CallConnected {
+					out[d.DN] = CallRinging
+				}
 			}
 		}
 	}
-	return busy, nil
+	return out, nil
 }
 
-// StatusFor derives the lamp status from 3CX presence. A call overrides the
-// profile, except when the extension is offline. custom maps lowercase profile
-// names (3CX exposes custom statuses as "Custom 1", "Custom 2") to a status.
-func StatusFor(u PresenceUser, inCall bool, custom map[string]string) string {
+// StatusFor derives the lamp status from 3CX presence. A call (call is "",
+// CallRinging or CallConnected) overrides the profile, except when the
+// extension is offline. custom maps lowercase profile names (3CX exposes
+// custom statuses as "Custom 1", "Custom 2") to a status.
+func StatusFor(u PresenceUser, call string, custom map[string]string) string {
 	if !u.IsRegistered {
 		return "offline"
 	}
-	if inCall {
+	switch call {
+	case CallConnected:
 		return "busy"
+	case CallRinging:
+		return "ringing"
 	}
-	// 3CX reports "Do not disturb" in its clients as the profile "Out of office"
-	// in the XAPI (verified on the PBX), so that profile shows purple.
 	if s, ok := custom[strings.ToLower(strings.TrimSpace(u.Profile))]; ok {
 		return s
 	}
+	// 3CX reports "Do not disturb" in its clients as the profile "Out of office"
+	// in the XAPI (verified on the PBX), so that profile shows red.
 	if strings.EqualFold(strings.TrimSpace(u.Profile), "Out of office") {
 		return "dnd"
 	}

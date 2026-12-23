@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -12,9 +13,17 @@ type Applier interface {
 	Apply(ctx context.Context, url, key string, col Color) error
 }
 
-// BusyTimeout is how long a webhook-set "busy" is trusted when ActiveCalls is
+// BusyTimeout is how long a webhook-set "busy" is trusted when /callcontrol is
 // not available; it protects against a missed end-of-call event.
 const BusyTimeout = 2 * time.Hour
+
+// blinkColor is the "on" color while a call is ringing.
+var blinkColor = Color{R: 255, G: 200, B: 0}
+
+type blinker struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
 
 // Poller syncs 3CX presence to the lamps of the users in the database.
 type Poller struct {
@@ -29,10 +38,15 @@ type Poller struct {
 	// (a color stays on for at most 4 hours). 0 disables the refresh.
 	RefreshEvery time.Duration
 	ResetPause   time.Duration
+	// BlinkEvery is the on/off period while a call is ringing (default 600ms).
+	BlinkEvery time.Duration
 
 	Now         func() time.Time // for tests; defaults to time.Now
 	warnedCalls bool
 	lastSent    map[string]time.Time
+
+	mu       sync.Mutex
+	blinkers map[string]*blinker
 }
 
 func (p *Poller) now() time.Time {
@@ -68,10 +82,60 @@ func (p *Poller) pause(ctx context.Context) {
 	}
 }
 
+// startBlink makes the lamp of ext alternate between yellow and off until
+// stopBlink is called.
+func (p *Poller) startBlink(ctx context.Context, ext, url, key string) {
+	p.stopBlink(ext)
+	every := p.BlinkEvery
+	if every <= 0 {
+		every = 600 * time.Millisecond
+	}
+	bctx, cancel := context.WithCancel(ctx)
+	b := &blinker{cancel: cancel, done: make(chan struct{})}
+	p.mu.Lock()
+	if p.blinkers == nil {
+		p.blinkers = map[string]*blinker{}
+	}
+	p.blinkers[ext] = b
+	p.mu.Unlock()
+	go func() {
+		defer close(b.done)
+		on := true
+		for {
+			col := Color{Clear: true}
+			if on {
+				col = blinkColor
+			}
+			if err := p.Lamp.Apply(bctx, url, key, col); err != nil && bctx.Err() == nil {
+				log.Printf("3cx poll: lamp %s: %v", ext, err)
+			}
+			on = !on
+			select {
+			case <-bctx.Done():
+				return
+			case <-time.After(every):
+			}
+		}
+	}()
+}
+
+// stopBlink stops the blink loop of ext and waits until it has finished, so
+// no blink command can arrive after the next color.
+func (p *Poller) stopBlink(ext string) {
+	p.mu.Lock()
+	b := p.blinkers[ext]
+	delete(p.blinkers, ext)
+	p.mu.Unlock()
+	if b != nil {
+		b.cancel()
+		<-b.done
+	}
+}
+
 // Tick performs a single sync. The lamp is updated before the status is
 // stored, so a failed update is retried on the next tick.
 //
-// Without ActiveCalls rights, calls are reported by the webhook (route B):
+// Without Call Control rights, calls are reported by the webhook (route B):
 // a user whose status is "busy" is then left alone until the webhook sends a
 // new status, or until BusyTimeout has passed.
 func (p *Poller) Tick(ctx context.Context) error {
@@ -83,17 +147,17 @@ func (p *Poller) Tick(ctx context.Context) error {
 		return err
 	}
 	callsKnown := true
-	busy, err := p.TX.ActiveCalls(ctx)
+	calls, err := p.TX.CallStates(ctx)
 	if err != nil {
 		if !errors.Is(err, ErrForbidden) {
 			return err
 		}
 		if !p.warnedCalls {
-			log.Printf("3cx: geen rechten voor ActiveCalls; gesprekken (busy) komen via de webhook")
+			log.Printf("3cx: geen toegang tot /callcontrol; gesprekken (busy) komen via de webhook")
 			p.warnedCalls = true
 		}
 		callsKnown = false
-		busy = map[string]bool{}
+		calls = map[string]string{}
 	}
 	byExt := map[string]PresenceUser{}
 	for _, u := range pres {
@@ -112,10 +176,11 @@ func (p *Poller) Tick(ctx context.Context) error {
 		if !callsKnown && u.Status == "busy" && p.now().Sub(u.UpdatedAt) < BusyTimeout {
 			want = "busy" // set by the webhook, keep it
 		} else {
-			want = StatusFor(pu, busy[u.Extension], p.Custom)
+			want = StatusFor(pu, calls[u.Extension], p.Custom)
 		}
 		changed := want != u.Status
-		due := !changed && want != "offline" && p.RefreshEvery > 0 &&
+		// A blinking lamp needs no refresh: it is switched every few hundred ms.
+		due := !changed && want != "offline" && want != "ringing" && p.RefreshEvery > 0 &&
 			p.now().Sub(p.lastSent[u.Extension]) >= p.RefreshEvery
 		if !changed && !due {
 			continue
@@ -125,17 +190,22 @@ func (p *Poller) Tick(ctx context.Context) error {
 			log.Printf("3cx poll: %s: %v", u.Extension, err)
 			continue
 		}
-		if due {
-			// Switch off briefly to reset the timer of the lamp.
-			if err := p.Lamp.Apply(ctx, full.LampURL, full.LampKey, Color{Clear: true}); err != nil {
+		p.stopBlink(u.Extension)
+		if want == "ringing" {
+			p.startBlink(ctx, u.Extension, full.LampURL, full.LampKey)
+		} else {
+			if due {
+				// Switch off briefly to reset the timer of the lamp.
+				if err := p.Lamp.Apply(ctx, full.LampURL, full.LampKey, Color{Clear: true}); err != nil {
+					log.Printf("3cx poll: lamp %s: %v", u.Extension, err)
+					continue
+				}
+				p.pause(ctx)
+			}
+			if err := p.Lamp.Apply(ctx, full.LampURL, full.LampKey, ColorFor(want)); err != nil {
 				log.Printf("3cx poll: lamp %s: %v", u.Extension, err)
 				continue
 			}
-			p.pause(ctx)
-		}
-		if err := p.Lamp.Apply(ctx, full.LampURL, full.LampKey, ColorFor(want)); err != nil {
-			log.Printf("3cx poll: lamp %s: %v", u.Extension, err)
-			continue
 		}
 		p.lastSent[u.Extension] = p.now()
 		if changed {
